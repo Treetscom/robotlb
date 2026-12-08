@@ -31,7 +31,7 @@ use k8s_openapi::{
 };
 use kube::{
     Resource, ResourceExt,
-    api::{ListParams, PatchParams},
+    api::{ListParams, PartialObjectMeta, PatchParams},
     runtime::{
         Controller, WatchStreamExt,
         controller::{self, Action},
@@ -208,8 +208,8 @@ fn cluster_changes(
     // send the slice's service there instead and drop this watch's reconcile-all.
     tokio::spawn(async move {
         let mut events = std::pin::pin!(
-            watcher::metadata_watcher(
-                kube::Api::<EndpointSlice>::all(client),
+            watcher::watcher(
+                kube::Api::<PartialObjectMeta<EndpointSlice>>::all(client),
                 watcher::Config::default()
             )
             .default_backoff()
@@ -298,16 +298,18 @@ async fn report_failure(svc: &Service, context: &CurrentContext, error: &RobotLB
             controller: "robotlb".to_string(),
             instance: None,
         },
-        svc.object_ref(&()),
     );
     let published = recorder
-        .publish(Event {
-            type_: EventType::Warning,
-            reason: "SyncLoadBalancerFailed".to_string(),
-            note: Some(event_note(error, &context.config.hcloud_token)),
-            action: "Reconcile".to_string(),
-            secondary: None,
-        })
+        .publish(
+            &Event {
+                type_: EventType::Warning,
+                reason: "SyncLoadBalancerFailed".to_string(),
+                note: Some(event_note(error, &context.config.hcloud_token)),
+                action: "Reconcile".to_string(),
+                secondary: None,
+            },
+            &svc.object_ref(&()),
+        )
         .await;
     if let Err(publish_error) = published {
         tracing::warn!("Cannot publish an event for the service: {publish_error}");
@@ -1251,7 +1253,7 @@ mod tests {
                 finalizers: Some(vec![consts::FINALIZER_NAME.to_string()]),
                 deletion_timestamp: deleting.then(|| {
                     k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
-                        k8s_openapi::chrono::Utc::now(),
+                        k8s_openapi::jiff::Timestamp::now(),
                     )
                 }),
                 ..Default::default()

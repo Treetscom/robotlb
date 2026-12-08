@@ -227,7 +227,7 @@ mod tests {
         svc.spec.as_mut().unwrap().load_balancer_class = Some("other".to_string());
         assert!(!settled(&svc, true));
         let mut svc = service();
-        svc.metadata.deletion_timestamp = Some(Time(k8s_openapi::chrono::Utc::now()));
+        svc.metadata.deletion_timestamp = Some(Time(k8s_openapi::jiff::Timestamp::now()));
         assert!(!settled(&svc, true));
     }
 
