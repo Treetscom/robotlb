@@ -236,10 +236,20 @@ pub struct CurrentContext {
     pub hcloud_config: HCloudConfig,
     pub rate_limit: Arc<RateLimitGate>,
     pub error_backoff: Arc<ErrorBackoff>,
+    /// One recorder for every service: its cache turns a failure that repeats
+    /// into one event with a growing count instead of a new event each time.
+    pub recorder: Recorder,
 }
 impl CurrentContext {
     #[must_use]
     pub fn new(client: kube::Client, config: OperatorConfig, hcloud_config: HCloudConfig) -> Self {
+        let recorder = Recorder::new(
+            client.clone(),
+            Reporter {
+                controller: "robotlb".to_string(),
+                instance: None,
+            },
+        );
         Self {
             client,
             memo: Arc::default(),
@@ -247,6 +257,7 @@ impl CurrentContext {
             hcloud_config,
             rate_limit: Arc::default(),
             error_backoff: Arc::default(),
+            recorder,
         }
     }
 }
@@ -291,15 +302,11 @@ const fn publishes_event(error: &RobotLBError) -> bool {
 }
 
 /// Put the error on the service as a warning event, where `kubectl describe` shows it.
+/// A failure that repeats within six minutes of the last one updates the count of
+/// the same event, which keeps the note of its first failure.
 async fn report_failure(svc: &Service, context: &CurrentContext, error: &RobotLBError) {
-    let recorder = Recorder::new(
-        context.client.clone(),
-        Reporter {
-            controller: "robotlb".to_string(),
-            instance: None,
-        },
-    );
-    let published = recorder
+    let published = context
+        .recorder
         .publish(
             &Event {
                 type_: EventType::Warning,
