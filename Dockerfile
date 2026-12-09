@@ -1,4 +1,4 @@
-FROM rust:1.99-trixie AS builder
+FROM rust:1.100-trixie AS builder
 
 RUN apt-get update && apt-get install -y pkg-config libssl-dev && apt-get clean
 
