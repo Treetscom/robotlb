@@ -44,7 +44,7 @@ serviceAccount:
     verbs: [get, list, watch]
   - apiGroups: [events.k8s.io]
     resources: [events]
-    verbs: [create]
+    verbs: [create, patch]
 
 podAnnotations: {}
 podLabels: {}
