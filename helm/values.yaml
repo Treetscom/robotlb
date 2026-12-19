@@ -17,6 +17,9 @@ envs:
   # Put in front of default balancer names when several clusters share a Hetzner
   # project. A DNS label: lowercase letters, digits and `-`, at most 63 characters.
   # ROBOTLB_CLUSTER_NAME: "prod"
+  # Node address type used as the target of balancers without a network:
+  # ExternalIP, the default, or InternalIP on servers whose only address is public.
+  # ROBOTLB_NODE_ADDRESS_TYPE: "InternalIP"
 
 existingSecrets: []
 

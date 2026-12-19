@@ -18,6 +18,8 @@ Before using this operator, make sure:
 
 If you meet all the requirements, you can deploy `robotlb`.
 
+Servers without a vSwitch can be targeted by their public addresses instead: see `ROBOTLB_NODE_ADDRESS_TYPE` in [How it works](#how-it-works).
+
 ## Deploying
 
 The recommended way to deploy this operator is using the Helm chart.
@@ -47,6 +49,8 @@ Target nodes are selected according to the service's `externalTrafficPolicy`:
 Nodes labelled `node.kubernetes.io/exclude-from-external-load-balancers`, which kubeadm puts on control-plane nodes, stay out of every balancer under either policy.
 
 Setting `ROBOTLB_DYNAMIC_NODE_SELECTOR` to `false` replaces both with the node selector from the `robotlb/node-selector` annotation.
+
+For a balancer in a cloud network, from `ROBOTLB_DEFAULT_NETWORK` or the `robotlb/lb-network` annotation, robotlb uses the `InternalIP` of each node, its address in the vSwitch subnet, as the target. For a balancer without a network, robotlb uses the `ExternalIP` of each node, or its `InternalIP` when you set `ROBOTLB_NODE_ADDRESS_TYPE` to `InternalIP`. Set it on servers that have a single public address and no vSwitch: the kubelet reports that address as the node's `InternalIP`, and a cloud controller has no other address to set as `ExternalIP`, so it sets none or removes one equal to the `InternalIP`. Leave it unset where the `InternalIP` is a private address, because Hetzner does not accept a private address as the target of a balancer outside a network. A node without an address of the chosen type is not a target, and robotlb does not fall back to the other type. robotlb logs a warning for such a node once, and again only if the node has had such an address in between.
 
 A balancer type caps how many targets it holds: `lb11`, the default type, holds 25. When more nodes are selected than the type holds, the extra ones are dropped in a stable order and a warning names the limit. Pick a bigger type through `ROBOTLB_DEFAULT_LB_TYPE` or the `robotlb/balancer-type` annotation to use the whole cluster.
 
@@ -96,6 +100,18 @@ Options:
           Default network to use for load balancers. If not set, then only network from the service annotation will be used
 
           [env: ROBOTLB_DEFAULT_NETWORK=]
+
+      --node-address-type <NODE_ADDRESS_TYPE>
+          Node address type used as the target of balancers without a network.
+
+          Use `InternalIP` on servers whose one public address the kubelet reports as `InternalIP`, with no `ExternalIP` set. In a network, the target is always the `InternalIP`. A node without an address of the type is not a target, and robotlb logs it once per node.
+
+          Possible values:
+          - ExternalIP: The address a cloud controller sets for traffic from outside the cluster
+          - InternalIP: The address the kubelet reports: on a server with one public address, that address
+
+          [env: ROBOTLB_NODE_ADDRESS_TYPE=]
+          [default: ExternalIP]
 
       --dynamic-node-selector
           If enabled, the operator will try to find target nodes based on the service's traffic policy, and under `Local` on the nodes serving the service's endpoints. I
