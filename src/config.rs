@@ -1,4 +1,4 @@
-use crate::ip_mode::IPMode;
+use crate::{address::AddressType, ip_mode::IPMode};
 use clap::Parser;
 use tracing::level_filters::LevelFilter;
 
@@ -18,6 +18,21 @@ pub struct OperatorConfig {
     /// If not set, then only network from the service annotation will be used.
     #[arg(long, env = "ROBOTLB_DEFAULT_NETWORK", default_value = None)]
     pub default_network: Option<String>,
+
+    /// Node address type used as the target of balancers without a network.
+    ///
+    /// Use `InternalIP` on servers whose one public address
+    /// the kubelet reports as `InternalIP`, with no `ExternalIP` set.
+    /// In a network, the target is always the `InternalIP`. A node without
+    /// an address of the type is not a target, and robotlb logs it once per node.
+    #[arg(
+        long = "node-address-type",
+        env = "ROBOTLB_NODE_ADDRESS_TYPE",
+        value_name = "NODE_ADDRESS_TYPE",
+        value_enum,
+        default_value_t = AddressType::ExternalIP
+    )]
+    pub address_type: AddressType,
 
     /// If enabled, the operator will try to find target nodes based on the service's traffic policy, and under `Local` on the nodes serving the service's endpoints.
     /// If disabled, the operator will try to find target nodes based on the node selector.
@@ -98,7 +113,7 @@ pub struct OperatorConfig {
 #[cfg(test)]
 mod tests {
     use super::OperatorConfig;
-    use crate::ip_mode::IPMode;
+    use crate::{address::AddressType, ip_mode::IPMode};
     use clap::Parser;
 
     fn parse(resync: &str) -> Result<OperatorConfig, clap::Error> {
@@ -130,6 +145,45 @@ mod tests {
         assert!(parse("31536001").is_err());
         assert_eq!(parse("31536000").unwrap().resync_interval, 31_536_000);
         assert_eq!(parse("1").unwrap().resync_interval, 1);
+    }
+
+    fn parse_with_address_type(address_type: &str) -> Result<OperatorConfig, clap::Error> {
+        OperatorConfig::try_parse_from([
+            "robotlb",
+            "--hcloud-token",
+            "t",
+            "--node-address-type",
+            address_type,
+        ])
+    }
+
+    #[test]
+    fn the_node_address_type_defaults_to_external_ip() {
+        assert_eq!(parse("300").unwrap().address_type, AddressType::ExternalIP);
+    }
+
+    #[test]
+    fn the_node_address_type_can_be_set_to_either_ip() {
+        for address_type in [AddressType::ExternalIP, AddressType::InternalIP] {
+            assert_eq!(
+                parse_with_address_type(address_type.as_str())
+                    .unwrap()
+                    .address_type,
+                address_type
+            );
+        }
+    }
+
+    // The values are spelled as Kubernetes spells node address types.
+    // Host names and DNS names are rejected: Hetzner takes only IPs as targets.
+    #[test]
+    fn an_unknown_node_address_type_is_rejected() {
+        for input in ["internalip", "INTERNALIP", "Hostname", "ExternalDNS", ""] {
+            assert!(
+                parse_with_address_type(input).is_err(),
+                "{input:?} must be rejected"
+            );
+        }
     }
 
     #[test]

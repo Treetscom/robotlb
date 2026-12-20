@@ -16,6 +16,7 @@
     )
 ]
 
+use address::{AddressType, MissingAddresses, find_addresses};
 use backoff::ErrorBackoff;
 use clap::Parser;
 use config::OperatorConfig;
@@ -49,6 +50,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub mod address;
 pub mod backoff;
 pub mod config;
 pub mod consts;
@@ -236,6 +238,7 @@ pub struct CurrentContext {
     pub hcloud_config: HCloudConfig,
     pub rate_limit: Arc<RateLimitGate>,
     pub error_backoff: Arc<ErrorBackoff>,
+    pub missing_addresses: Arc<MissingAddresses>,
     /// One recorder for every service: its cache turns a failure that repeats
     /// into one event with a growing count instead of a new event each time.
     pub recorder: Recorder,
@@ -257,6 +260,7 @@ impl CurrentContext {
             hcloud_config,
             rate_limit: Arc::default(),
             error_backoff: Arc::default(),
+            missing_addresses: Arc::default(),
             recorder,
         }
     }
@@ -592,11 +596,7 @@ pub async fn reconcile_load_balancer(
     svc: Arc<Service>,
     context: Arc<CurrentContext>,
 ) -> RobotLBResult<Action> {
-    let node_ip_type = if lb.network_name.is_none() {
-        "ExternalIP"
-    } else {
-        "InternalIP"
-    };
+    let address_type = AddressType::choose(context.config.address_type, lb.network_name.is_some());
 
     let nodes = match node_source(&svc, context.config.dynamic_node_selector) {
         NodeSource::Annotation => get_nodes_by_selector(&svc, &context).await?,
@@ -604,19 +604,7 @@ pub async fn reconcile_load_balancer(
         NodeSource::AllNodes => get_all_nodes(&context).await?,
     };
 
-    for node in nodes {
-        let Some(status) = node.status else {
-            continue;
-        };
-        let Some(addresses) = status.addresses else {
-            continue;
-        };
-        for addr in addresses {
-            if addr.type_ == node_ip_type {
-                lb.add_target(&addr.address);
-            }
-        }
-    }
+    add_targets(&mut lb, &nodes, address_type, &context.missing_addresses);
 
     for service in collect_lb_services(&svc) {
         lb.add_service(service.listen_port, service.target_port);
@@ -697,6 +685,26 @@ pub async fn reconcile_load_balancer(
     Ok(Action::requeue(requeue))
 }
 
+/// Target every address of the type on the nodes.
+/// A node without one is not a target, and robotlb logs it once until it has one again.
+fn add_targets(
+    lb: &mut LoadBalancer,
+    nodes: &[Node],
+    address_type: AddressType,
+    missing: &MissingAddresses,
+) {
+    for node in nodes {
+        let name = node.name_any();
+        let addresses = find_addresses(node, address_type);
+        if missing.record(&name, address_type, !addresses.is_empty()) {
+            tracing::warn!("Node {name} has no {address_type} address and is not a target");
+        }
+        for address in addresses {
+            lb.add_target(address);
+        }
+    }
+}
+
 /// A target Hetzner rejected, for a reason other than the rate limit, may be accepted
 /// on the next try, so it is retried as soon as a failed reconcile would be.
 const fn success_requeue(targets_missing: bool, resync_interval: u64) -> Duration {
@@ -739,15 +747,17 @@ fn error_action(
 #[cfg(test)]
 mod tests {
     use super::{
-        CurrentContext, HCloudConfig, NodeSource, OperatorConfig, RobotLBError, ServiceRole,
-        balancer_for, collect_lb_services, consts, error_action, event_note, is_excluded_from_lb,
-        is_lb_eligible_node, is_local_traffic_policy, node_source, publishes_event, service_role,
-        slice_triggers, success_requeue,
+        AddressType, CurrentContext, HCloudConfig, LoadBalancer, MissingAddresses, NodeSource,
+        OperatorConfig, RobotLBError, ServiceRole, add_targets, balancer_for, collect_lb_services,
+        consts, error_action, event_note, is_excluded_from_lb, is_lb_eligible_node,
+        is_local_traffic_policy, node_source, publishes_event, service_role, slice_triggers,
+        success_requeue,
     };
     use clap::Parser;
     use k8s_openapi::{
         api::core::v1::{
-            Node, NodeCondition, NodeSpec, NodeStatus, Service, ServicePort, ServiceSpec,
+            Node, NodeAddress, NodeCondition, NodeSpec, NodeStatus, Service, ServicePort,
+            ServiceSpec,
         },
         apimachinery::pkg::apis::meta::v1::ObjectMeta,
     };
@@ -963,6 +973,85 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(node_source(&svc, false), NodeSource::Annotation);
+    }
+
+    fn addressed_node(name: &str, addresses: &[(&str, &str)]) -> Node {
+        Node {
+            metadata: ObjectMeta {
+                name: Some(name.to_string()),
+                ..Default::default()
+            },
+            status: Some(NodeStatus {
+                addresses: Some(
+                    addresses
+                        .iter()
+                        .map(|(type_, address)| NodeAddress {
+                            type_: (*type_).to_string(),
+                            address: (*address).to_string(),
+                        })
+                        .collect(),
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    // A node in a vSwitch, with an ExternalIP from a cloud controller,
+    // and a server whose one public address the kubelet reports as InternalIP.
+    fn mixed_nodes() -> [Node; 2] {
+        [
+            addressed_node(
+                "private",
+                &[("InternalIP", "10.0.0.1"), ("ExternalIP", "203.0.113.1")],
+            ),
+            addressed_node("public", &[("InternalIP", "203.0.113.2")]),
+        ]
+    }
+
+    fn targets(address_type: AddressType, missing: &MissingAddresses) -> Vec<String> {
+        let mut lb = LoadBalancer::default();
+        add_targets(&mut lb, &mixed_nodes(), address_type, missing);
+        lb.targets
+    }
+
+    #[test]
+    fn by_default_a_balancer_without_a_network_targets_external_ips() {
+        let address_type = AddressType::choose(AddressType::default(), false);
+        assert_eq!(
+            targets(address_type, &MissingAddresses::default()),
+            ["203.0.113.1"]
+        );
+    }
+
+    #[test]
+    fn internal_ip_makes_a_balancer_without_a_network_target_internal_ips() {
+        let address_type = AddressType::choose(AddressType::InternalIP, false);
+        assert_eq!(
+            targets(address_type, &MissingAddresses::default()),
+            ["10.0.0.1", "203.0.113.2"]
+        );
+    }
+
+    #[test]
+    fn a_balancer_in_a_network_targets_internal_ips_under_either_setting() {
+        for configured in [AddressType::ExternalIP, AddressType::InternalIP] {
+            let address_type = AddressType::choose(configured, true);
+            assert_eq!(
+                targets(address_type, &MissingAddresses::default()),
+                ["10.0.0.1", "203.0.113.2"]
+            );
+        }
+    }
+
+    // After one pass, the node without the address is recorded,
+    // so it is not reported again, and the node that has one is not recorded.
+    #[test]
+    fn a_node_without_the_address_is_skipped_and_recorded() {
+        let missing = MissingAddresses::default();
+        assert_eq!(targets(AddressType::ExternalIP, &missing), ["203.0.113.1"]);
+        assert!(!missing.record("public", AddressType::ExternalIP, false));
+        assert!(missing.record("private", AddressType::ExternalIP, false));
     }
 
     #[test]
